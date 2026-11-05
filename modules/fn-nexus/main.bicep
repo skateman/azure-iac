@@ -18,7 +18,7 @@ param spaClientId string
 var functionAppName = 'fn-nexus'
 
 // Reference to existing Key Vault (created in main.bicep)
-resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
+resource keyVault 'Microsoft.KeyVault/vaults@2026-02-01' existing = {
   name: 'kv-${uniqueString(resourceGroup().id)}'
 }
 
@@ -45,7 +45,7 @@ var keyVaultAppSettings = [for secretName in secretNames: {
 }]
 
 // Reference existing secrets in Key Vault
-resource secrets 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing = [
+resource secrets 'Microsoft.KeyVault/vaults/secrets@2026-02-01' existing = [
   for secretName in secretNames: {
     parent: keyVault
     name: secretName
@@ -61,7 +61,7 @@ resource openAiAccount 'Microsoft.CognitiveServices/accounts@2024-10-01' existin
 // Store the Azure OpenAI account key in Key Vault. Functions read it via a Key
 // Vault reference App Setting (resolved by the Function App's
 // keyVaultReferenceIdentity). Generic name so any function can reuse it.
-resource openAiKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+resource openAiKeySecret 'Microsoft.KeyVault/vaults/secrets@2026-02-01' = {
   parent: keyVault
   name: 'oai-key'
   properties: {
@@ -151,7 +151,7 @@ var serviceSasProperties = {
   signedStart: sasStart
 }
 
-resource storageSasSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+resource storageSasSecret 'Microsoft.KeyVault/vaults/secrets@2026-02-01' = {
   parent: keyVault
   name: 'nexus-results'
   properties: {

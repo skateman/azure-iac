@@ -9,7 +9,7 @@ var tenantId = tenant().tenantId
 var keyVaultName = 'kv-${uniqueString(resourceGroup().id)}'
 
 // Key Vault resource - only deploy if not in lookup mode
-resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = if (!lookupOnly) {
+resource keyVault 'Microsoft.KeyVault/vaults@2026-02-01' = if (!lookupOnly) {
   name: keyVaultName
   location: resourceGroup().location
   properties: {

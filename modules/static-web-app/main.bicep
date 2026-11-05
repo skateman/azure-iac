@@ -14,7 +14,7 @@ param appName string
 param location string = 'westeurope'
 
 // Shared Key Vault (same naming convention as the other modules).
-resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
+resource keyVault 'Microsoft.KeyVault/vaults@2026-02-01' existing = {
   name: 'kv-${uniqueString(resourceGroup().id)}'
 }
 
@@ -31,7 +31,7 @@ resource staticSite 'Microsoft.Web/staticSites@2024-11-01' = {
 }
 
 // Store the content-deploy token in Key Vault (consumed by the app's deploy workflow).
-resource deployTokenSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+resource deployTokenSecret 'Microsoft.KeyVault/vaults/secrets@2026-02-01' = {
   parent: keyVault
   name: 'swa-${appName}-token'
   properties: {

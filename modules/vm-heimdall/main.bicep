@@ -142,7 +142,7 @@ resource virtualMachine 'Microsoft.Compute/virtualMachines@2023-09-01' = {
 }
 
 // Reference to existing Key Vault (created in main.bicep)
-resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
+resource keyVault 'Microsoft.KeyVault/vaults@2026-02-01' existing = {
   name: 'kv-${uniqueString(resourceGroup().id)}'
 }
 
