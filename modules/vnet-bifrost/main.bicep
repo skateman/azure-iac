@@ -31,6 +31,19 @@ var onsiteSecurityRules = empty(onsiteNetworkPrefixes)
         }
       }
       {
+        name: 'AllowHamlah27ToShelly'
+        properties: {
+          protocol: 'Tcp'
+          sourcePortRange: '*'
+          destinationPortRange: '80'
+          sourceAddressPrefix: '10.45.9.27/32'
+          destinationAddressPrefixes: onsiteNetworkPrefixes
+          access: 'Allow'
+          priority: 1024
+          direction: 'Outbound'
+        }
+      }
+      {
         name: 'AllowHamlah27ToESPHome'
         properties: {
           protocol: 'Tcp'
