@@ -313,7 +313,7 @@ resource functionAppAuth 'Microsoft.Web/sites/config@2024-11-01' = {
         enabled: true
         registration: {
           // v2 issuer to match the SPA's v2 access tokens
-          // (app-registration.bicep sets requestedAccessTokenVersion: 2).
+          // (modules/auth/spa sets requestedAccessTokenVersion: 2).
           openIdIssuer: '${environment().authentication.loginEndpoint}${tenant().tenantId}/v2.0'
           clientId: spaClientId
         }

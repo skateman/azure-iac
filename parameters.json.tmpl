@@ -45,12 +45,20 @@
         "secretName": "apps-domain-suffix"
       }
     },
-    "spaClientId": {
+    "homeApps": {
       "reference": {
         "keyVault": {
           "id": "/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}/providers/Microsoft.KeyVault/vaults/${KEYVAULT_NAME}"
         },
-        "secretName": "spa-client-id"
+        "secretName": "home-apps"
+      }
+    },
+    "homeAppsDomainSuffix": {
+      "reference": {
+        "keyVault": {
+          "id": "/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_RESOURCE_GROUP}/providers/Microsoft.KeyVault/vaults/${KEYVAULT_NAME}"
+        },
+        "secretName": "home-apps-domain-suffix"
       }
     }
   }

@@ -1,9 +1,5 @@
+// SPA app registration module
 // Shared Microsoft Entra app registration backing every PWA on the platform.
-// Deploy MANUALLY (your own `az login`), NOT via CI — the GitHub Actions service
-// principal intentionally lacks Graph app-management rights. See the README
-// ("Shared SPA app registration") for the deploy + secret-setup script.
-
-targetScope = 'resourceGroup'
 
 extension 'br:mcr.microsoft.com/bicep/extensions/microsoftgraph/v1.0:1.0.0'
 
@@ -11,9 +7,11 @@ extension 'br:mcr.microsoft.com/bicep/extensions/microsoftgraph/v1.0:1.0.0'
 param appName string = 'spa'
 
 @description('Comma-separated app names hosted on the platform.')
-param apps string = 'tankstelle'
+@secure()
+param apps string
 
 @description('Domain suffix for the apps.')
+@secure()
 param appsDomainSuffix string
 
 @description('Extra redirect URIs (e.g. local dev ports).')

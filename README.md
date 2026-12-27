@@ -27,8 +27,10 @@ Declarative configuration of an Azure resource group with reconciliation.
 * Static Web Apps - `swa-<app>` (one per app in `apps`)
   * Free tier; hosts each PWA. Custom domain derived as `<app>.<suffix>`
   * Per-app module under `modules/static-web-app`, instantiated in a loop over the `apps` list
-
-`app-registration.bicep` is deployed **manually** (not by CI — see below).
+* Microsoft Entra app registrations - `modules/auth`
+  * `spa` - browser sign-in for every PWA (see [SPA app registration](#spa-app-registration))
+  * `homeapp` - server-side web sign-in, e.g. for an OIDC reverse proxy
+    (see [Home app registration](#home-app-registration))
 
 ## Setup
 First of all, you would need a resource group that ARM/bicep would fully manage. Ideally, this should be empty to avoid collisions with the reconciler.
@@ -58,11 +60,13 @@ az role definition create --role-definition '{
 }'
 ```
 
-3. Create a custom role for assigning Key Vault access to Managed Identities:
+3. Create a custom role for assigning roles to the Managed Identities the templates create. On
+its own it can assign any role to anyone in the Resource Group; the condition in step 5
+narrows it:
 ```sh
 az role definition create --role-definition '{
   "Name": "Key Vault Access Grantor",
-  "Description": "Allows granting Key Vault Secrets User role to Managed Identities only under a Resource Group",
+  "Description": "Allows granting roles to Managed Identities under a Resource Group; restricted by the assignment condition",
   "Actions": [
     "Microsoft.Authorization/roleAssignments/write",
     "Microsoft.Authorization/roleAssignments/read",
@@ -74,7 +78,9 @@ az role definition create --role-definition '{
 }'
 ```
 
-3. Create a custom Azure Policy that prevents self-assignment of Key Vault access:
+4. Create a custom Azure Policy that prevents self-assignment. A role assignment's
+`principalId` is the Service Principal's object id (`<spObjectId>`,
+`az ad sp show --id <appId> --query id -o tsv`), not the application id:
 ```sh
 az policy definition create \
   --name "prevent-github-oidc-self-assignment" \
@@ -94,7 +100,7 @@ az policy definition create \
         },
         {
           "field": "Microsoft.Authorization/roleAssignments/principalId",
-          "equals": "<appId>"
+          "equals": "<spObjectId>"
         }
       ]
     },
@@ -106,14 +112,50 @@ az policy definition create \
 az policy assignment create --name "no-github-oidc-self-assignment" --policy "prevent-github-oidc-self-assignment" --scope "/subscriptions/<subId>/resourceGroups/<rgName>"
 ```
 
-4. Assign the Contributor role and the custom roles to the Service Principal:
+5. Assign the Contributor role and the custom roles to the Service Principal. The condition
+on `Key Vault Access Grantor` lets it assign only the built-in roles the templates use
+(Storage Blob Data Owner, Storage Account Contributor, Storage Table Data Contributor,
+Key Vault Secrets User, Website Contributor), only to service principals and never to
+itself. Add a role's id to the list when a template starts assigning it:
 ```sh
 az role assignment create --assignee <appId> --role Contributor --scope /subscriptions/<subId>/resourceGroups/<rgName>
 az role assignment create --assignee <appId> --role "Key Vault Deploy Only" --scope /subscriptions/<subId>/resourceGroups/<rgName>
-az role assignment create --assignee <appId> --role "Key Vault Access Grantor" --scope /subscriptions/<subId>/resourceGroups/<rgName>
+az role assignment create --assignee <appId> --role "Key Vault Access Grantor" --scope /subscriptions/<subId>/resourceGroups/<rgName> \
+  --condition-version 2.0 --condition "((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {b7e6dc6d-f1e8-4753-8033-0f276bb0955b, 17d1049b-9a84-46fb-8f53-869881c3d3ab, 0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3, 4633458b-17de-408a-b874-0445c86b69e6, de139f84-1756-47ae-9be6-808fbbe84772} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAllValues:StringEqualsIgnoreCase {'ServicePrincipal'} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAllValues:GuidNotEquals {<spObjectId>}))"
 ```
 
-4. Create federated credentials for GitHub:
+6. Grant the Service Principal the Microsoft Graph application permission
+`Application.ReadWrite.OwnedBy`, so `modules/auth` can create and update the app
+registrations, then admin-consent it (needs Global Administrator or Privileged Role
+Administrator):
+```sh
+az ad app permission add --id <appId> --api 00000003-0000-0000-c000-000000000000 \
+  --api-permissions 18a4783c-866b-4cc7-a460-3d5e5662c884=Role
+az ad app permission admin-consent --id <appId>
+```
+The permission only covers apps the Service Principal owns. A registration that already
+existed before CI managed it (for example `spa`, if it was created by hand) needs the
+Service Principal added as an owner of both the app and its service principal first:
+```sh
+CI_SP=$(az ad sp show --id <appId> --query id -o tsv)
+EXISTING_SP=$(az ad sp show --id <existing app appId> --query id -o tsv)
+az ad app owner add --id <existing app appId> --owner-object-id "$CI_SP"
+az rest --method post \
+  --url "https://graph.microsoft.com/v1.0/servicePrincipals/$EXISTING_SP/owners/\$ref" \
+  --body "{\"@odata.id\": \"https://graph.microsoft.com/v1.0/directoryObjects/$CI_SP\"}"
+```
+If `admin-consent` does not take effect (`az rest --method get --url
+"https://graph.microsoft.com/v1.0/servicePrincipals/$CI_SP/appRoleAssignments"` stays
+empty), grant the permission directly:
+```sh
+az rest --method post \
+  --url "https://graph.microsoft.com/v1.0/servicePrincipals/$CI_SP/appRoleAssignments" \
+  --body "{\"principalId\": \"$CI_SP\", \"resourceId\": \"$(az ad sp show --id 00000003-0000-0000-c000-000000000000 --query id -o tsv)\", \"appRoleId\": \"18a4783c-866b-4cc7-a460-3d5e5662c884\"}"
+```
+CI never holds tenant-wide Graph permissions, so the home app's consent and user assignments
+are one-off manual steps (see [Home app registration](#home-app-registration)).
+
+7. Create federated credentials for GitHub:
 ```sh
 az ad app federated-credential create --id <appId> --parameters '{
   "name": "github-oidc-deploy",
@@ -133,7 +175,7 @@ az ad app federated-credential create --id <appId> --parameters '{
 }'
 ```
 
-6. In the repository set the following secrets:
+8. In the repository set the following secrets:
 * `AZURE_CLIENT_ID`
 * `AZURE_TENANT_ID`
 * `AZURE_SUBSCRIPTION_ID`
@@ -145,7 +187,9 @@ The pipeline deploys two bicep files after each other. The first step is the cre
 * `wg-ip-address`
 * `wg-private-key`
 * `wg-peer-*`
-* `spa-client-id`, `owner-oid`, `apps`, `apps-domain-suffix` - see [app-registration script](#shared-spa-app-registration)
+* `apps`, `apps-domain-suffix`, `owner-oid` - see [SPA app registration](#spa-app-registration)
+* `home-apps`, `home-apps-domain-suffix` - see [Home app registration](#home-app-registration)
+* the function secrets listed in `secretNames` in `modules/fn-nexus/main.bicep`
 
 As long as the Key Vault does not contain these secrets, the resources defined in the `main.bicep` will fail to deploy. By default, not even the owner of the Resource Group has access to the contents of the Key Vault. Our proposed approach is to create a role that enables the creation but not the reading of secrets and assign it to a user:
 
@@ -189,45 +233,33 @@ Unfortunately, uploading the image turned out to be the biggest challenge, the o
 
 It is important that you name the image `hamlah27` as ARM will expect it under this name.
 
-## Shared SPA app registration
-`app-registration.bicep` defines a single Microsoft Entra app registration shared by every
-PWA on the platform (single-tenant SPA that exposes an `access_as_user` API scope). Redirect
-URIs are derived from the `apps` list + the domain suffix; onboard a new app by adding it to
-`apps` and redeploying. It is **not** deployed by CI — creating app registrations needs
-Microsoft Graph app-management rights, which the GitHub Actions service principal
-intentionally does not have.
+## SPA app registration
+`modules/auth/spa` defines `spa`, a single-tenant Microsoft Entra app registration shared by
+every PWA. The PWAs sign in in the browser (no client secret) and request its
+`access_as_user` scope to call `fn-nexus`, which validates the tokens against its client id.
+Redirect URIs are derived from the `apps` list + the domain suffix as `https://<app>.<suffix>`,
+plus `http://localhost:5173` for local development. `main.bicep` deploys it through
+`modules/auth` and passes the client id to `fn-nexus`.
 
-Deploy it once with your own `az login`. The script below also populates the four
-auth/config Key Vault secrets that `main.bicep`:
+Populate its Key Vault secrets before the first deployment. `owner-oid` is the object id
+of the user `fn-nexus` treats as the owner:
 
 ```sh
-# App list + domain suffix -> Key Vault (consumed by main.bicep and the deploy below).
 az keyvault secret set --vault-name <kv> --name apps --value <apps>
 az keyvault secret set --vault-name <kv> --name apps-domain-suffix --value <suffix>
-
-# Deploy the app registration, capturing its client id straight from the output.
-CLIENT_ID=$(az deployment group create \
-  --resource-group <rg> \
-  --template-file app-registration.bicep \
-  --parameters apps=<apps> appsDomainSuffix=<suffix> \
-  --query properties.outputs.clientId.value -o tsv)
-
-# Auth identifiers -> Key Vault
-az keyvault secret set --vault-name <kv> --name spa-client-id --value "$CLIENT_ID"
 az keyvault secret set --vault-name <kv> --name owner-oid \
   --value "$(az ad signed-in-user show --query id -o tsv)"
-
-echo "Set VITE_ENTRA_CLIENT_ID=$CLIENT_ID in the PWA build."
 ```
 
-Until the `apps`, `apps-domain-suffix`, `spa-client-id` and `owner-oid` secrets exist,
-`main.bicep` will not deploy — the same contract as the other Key Vault parameter references
-above.
+After a deployment, read the client id for the PWA build (`VITE_ENTRA_CLIENT_ID`):
+
+```sh
+az ad app list --filter "uniqueName eq 'spa'" --query "[0].appId" -o tsv
+```
 
 ### Onboarding an app / binding custom domains
-1. Add the app to the `apps` Key Vault secret (re-run the app-registration script with the
-   extended `APPS` list so the redirect URI is added too), then deploy `main.bicep` → its
-   `swa-<app>` is created. Read its default `*.azurestaticapps.net` hostname.
+1. Add the app to the `apps` Key Vault secret, then deploy `main.bicep`: its redirect URI
+   is added and its `swa-<app>` is created. Read its default `*.azurestaticapps.net` hostname.
 2. Add a Namecheap CNAME `<app>.<suffix>` → that default hostname.
 3. Bind the custom domain **once** (out-of-band — not in the reconciling template):
    ```sh
@@ -236,14 +268,79 @@ above.
    The binding persists; the auto-deploying `main.bicep` never touches it (ARM incremental
    mode leaves resources it doesn't declare alone).
 
-`corsAllowedOrigins` and the app registration redirect URIs are derived automatically from
-the `apps` list + the suffix, so no per-app edits are needed there.
+`corsAllowedOrigins` and the redirect URIs are derived from the `apps` list + the suffix,
+so no per-app edits are needed there.
+
+## Home app registration
+`modules/auth/homeapp` defines `homeapp`, a single-tenant confidential (server-side) web
+client, e.g. for an OIDC reverse proxy. One registration serves any number of clients:
+each signs users in on its own host and keeps its own client secret. Only users or groups assigned to the app can sign in. `main.bicep`
+deploys it through `modules/auth`.
+
+Redirect URIs are derived from the `home-apps` list + its domain suffix as
+`https://<host>.<suffix>/oauth2/callback`. `home-apps` holds the client host names without
+the suffix, comma-separated; onboard a client by adding its host and redeploying:
+
+```sh
+az keyvault secret set --vault-name <kv> --name home-apps --value <hosts>
+az keyvault secret set --vault-name <kv> --name home-apps-domain-suffix --value <suffix>
+```
+
+### Allowing a user to sign in
+After the first deployment, allow each user once with your own `az login`. This needs Cloud
+Application Administrator, Application Administrator or Global Administrator, which is why
+CI does not do it. The first command consents to `openid profile email` on that user's
+behalf only, so they never see a consent prompt; the second assigns them to the app, which
+is what lets them sign in. The example allows the signed-in user:
+
+```sh
+USER_ID=$(az ad signed-in-user show --query id -o tsv)
+SP_ID=$(az ad sp list --filter "displayName eq 'homeapp'" --query '[0].id' -o tsv)
+GRAPH_SP_ID=$(az ad sp show --id 00000003-0000-0000-c000-000000000000 --query id -o tsv)
+az rest --method post --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants" \
+  --body "{\"clientId\": \"$SP_ID\", \"consentType\": \"Principal\", \"principalId\": \"$USER_ID\", \"resourceId\": \"$GRAPH_SP_ID\", \"scope\": \"openid profile email\"}"
+az rest --method post \
+  --url "https://graph.microsoft.com/v1.0/servicePrincipals/$SP_ID/appRoleAssignedTo" \
+  --body "{\"principalId\": \"$USER_ID\", \"resourceId\": \"$SP_ID\", \"appRoleId\": \"00000000-0000-0000-0000-000000000000\"}"
+```
+
+For another user, set `USER_ID` to their object id. To allow a group, assign its object id
+instead; its members then need tenant-wide consent (`az ad app permission admin-consent`),
+because per-user consent cannot target a group.
+
+### Client credentials
+Give every client its own client secret (`--append` keeps the others), so one can be
+revoked alone. Store it only on that client, never in this repository:
+
+```sh
+APP_OBJECT_ID=$(az ad app list --filter "uniqueName eq 'homeapp'" --query '[0].id' -o tsv)
+az ad app credential reset --id "$APP_OBJECT_ID" --append \
+  --display-name <client> --years 2 --query password -o tsv
+```
+
+Retire a client by removing its host from `home-apps`, redeploying and deleting its
+credential:
+
+```sh
+az ad app credential list --id "$APP_OBJECT_ID" --query "[].{name:displayName,keyId:keyId}"
+az ad app credential delete --id "$APP_OBJECT_ID" --key-id <keyId>
+```
+
+### When Entra is unavailable
+Entra is only contacted when a browser signs in. During an outage new sign-ins fail, but
+existing sessions keep working as long as the client validates its own session
+cookie and does not refresh tokens with Entra. Falling back to each service's own login is
+the client's job, not this registration's.
 
 ## Troubleshooting
 The VM deployment might fail if you have not accepted the license agreements for the SKU. Unfortunately, this cannot be done via bicep:
 ```sh
 az vm image terms accept --publisher kinvolk --offer flatcar-container-linux-free --plan lts2024-gen2
 ```
+
+The first deployment of a new app registration can fail with `Authorization_RequestDenied: ... the
+backing application of the service principal being created must in the local tenant`. Entra has
+not yet replicated the application created a moment earlier; re-run the failed job.
 
 ## License
 The application is available as open source under the terms of the [MIT License](http://opensource.org/licenses/MIT).

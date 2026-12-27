@@ -34,9 +34,13 @@ param apps string
 @secure()
 param appsDomainSuffix string
 
-@description('SPA app registration client id')
+@description('Comma-separated host names that sign users in through the home app registration, resolved from Key Vault.')
 @secure()
-param spaClientId string
+param homeApps string
+
+@description('Domain suffix for the home app hosts, resolved from Key Vault.')
+@secure()
+param homeAppsDomainSuffix string
 
 @description('Static Web App control-plane region (SWA is not available in every region).')
 param swaLocation string = 'westeurope'
@@ -50,6 +54,17 @@ var corsAllowedOrigins = join(corsArray, ',')
 metadata name = 'azure-iac'
 metadata description = 'Main Bicep template for declarative Azure resource management'
 metadata version = '1.0.0'
+
+// Microsoft Entra app registrations
+module auth 'modules/auth/main.bicep' = {
+  name: 'auth'
+  params: {
+    apps: apps
+    appsDomainSuffix: appsDomainSuffix
+    homeApps: homeApps
+    homeAppsDomainSuffix: homeAppsDomainSuffix
+  }
+}
 
 // Deploy Bifrost Virtual Network
 module bifrostNetwork 'modules/vnet-bifrost/main.bicep' = {
@@ -97,7 +112,7 @@ module nexusFunctionApp 'modules/fn-nexus/main.bicep' = {
     gjallarhornSubnetId: bifrostNetwork.outputs.gjallarhornSubnetId
     openAiDeployment: openAI.outputs.deploymentName
     corsAllowedOrigins: corsAllowedOrigins
-    spaClientId: spaClientId
+    spaClientId: auth.outputs.spaClientId
   }
 }
 
