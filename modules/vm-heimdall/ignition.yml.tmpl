@@ -5,6 +5,8 @@ systemd:
   units:
     - name: wireguard-manager.timer
       enabled: true
+    - name: wireguard-acl.service
+      enabled: true
 
 storage:
   files:
@@ -45,11 +47,9 @@ storage:
 
           NETDEV_CONFIG="/etc/systemd/network/10-wg0.netdev"
           NETWORK_CONFIG="/etc/systemd/network/10-wg0.network"
+          ACL_CONFIG="/etc/wireguard-acl.nft"
 
           echo "Checking for WireGuard configuration updates"
-
-          # Get current combined hash of both config files
-          current_hash=$(cat "$NETDEV_CONFIG" "$NETWORK_CONFIG" | sha256sum | cut -d' ' -f1)
 
           # Get access token from Azure Instance Metadata Service
           echo "Getting access token from managed identity..."
@@ -82,13 +82,88 @@ storage:
             done
           }
 
+          is_ipv4() {
+            local IFS=. octet
+            local -a octets
+            [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+            read -ra octets <<< "$1"
+            for octet in "${octets[@]}"; do
+              (( 10#$octet <= 255 )) || return 1
+            done
+          }
+
+          # Render nft rules for one X-Allow entry: <ipv4>[/<prefix>][:<port>[/tcp|/udp]]
+          render_allow_rule() {
+            local source_ip="$1" entry="$2"
+            local re='^([0-9.]+)(/([0-9]{1,2}))?(:([0-9]{1,5})(/(tcp|udp))?)?$'
+            [[ "$entry" =~ $re ]] || return 1
+
+            local destination="${BASH_REMATCH[1]}" prefix="${BASH_REMATCH[3]}"
+            local port="${BASH_REMATCH[5]}" protocol="${BASH_REMATCH[7]:-tcp}"
+            is_ipv4 "$destination" || return 1
+            if [[ -n "$prefix" ]]; then
+              (( 10#$prefix <= 32 )) || return 1
+              destination="$destination/$((10#$prefix))"
+            fi
+
+            local rule="iifname \"wg0\" ip saddr $source_ip ip daddr $destination"
+            if [[ -n "$port" ]]; then
+              (( 10#$port >= 1 && 10#$port <= 65535 )) || return 1
+              rule+=" $protocol dport $((10#$port))"
+            fi
+            echo "    $rule accept"
+          }
+
+          # Split a peer secret into its systemd [WireGuardPeer] body and, when it
+          # contains X-Allow lines, the nft rules restricting that peer.
+          # Peers without X-Allow are unrestricted.
+          process_peer() {
+            local peer_value="$1"
+            local x_allow_re='^[[:space:]]*X-Allow[[:space:]]*='
+            local allowed_ips_re='^[[:space:]]*AllowedIPs[[:space:]]*='
+
+            peer_body=$(grep -v -E "$x_allow_re" <<< "$peer_value" || true)
+            peer_rules=""
+            if ! grep -q -E "$x_allow_re" <<< "$peer_value"; then
+              return 0
+            fi
+
+            local allow_values
+            allow_values=$(grep -E "$x_allow_re" <<< "$peer_value" | sed -E "s/$x_allow_re//" | tr ',\n' '  ')
+
+            # Restricted peers must own exactly one IPv4 /32 so the source address
+            # in the firewall rules is the one WireGuard authenticates.
+            local -a sources
+            read -ra sources <<< "$(grep -E "$allowed_ips_re" <<< "$peer_value" | sed -E "s/$allowed_ips_re//" | tr ',\n' '  ')"
+            [[ ${#sources[@]} -eq 1 && "${sources[0]}" == */32 ]] || return 1
+            local source_ip="${sources[0]%/32}"
+            is_ipv4 "$source_ip" || return 1
+
+            local -a entries
+            read -ra entries <<< "$allow_values"
+            [[ ${#entries[@]} -gt 0 ]] || return 1
+
+            local entry rule
+            # Only replies to flows opened towards the peer bypass the allowlist;
+            # peer-initiated packets are re-checked, so tightening cuts live flows.
+            peer_rules+="    iifname \"wg0\" ip saddr $source_ip ct direction reply accept"$'\n'
+            for entry in "${entries[@]}"; do
+              rule=$(render_allow_rule "$source_ip" "$entry") || return 1
+              peer_rules+="$rule"$'\n'
+            done
+            peer_rules+="    iifname \"wg0\" ip saddr $source_ip drop"$'\n'
+
+            peer_input_rules="    iifname \"wg0\" ip saddr $source_ip ct direction reply accept"$'\n'
+            peer_input_rules+="    iifname \"wg0\" ip saddr $source_ip drop"$'\n'
+          }
+
           # Retrieve WireGuard private key and IP address from Key Vault
           echo "Retrieving WireGuard configuration from Key Vault..."
           wg_private_key=$(get_secret "wg-private-key")
           wg_ip_address=$(get_secret "wg-ip-address")
 
           # Generate netdev configuration
-          cat > "$NETDEV_CONFIG" << EOF
+          new_netdev=$(cat << EOF
           [NetDev]
           Name=wg0
           Kind=wireguard
@@ -98,18 +173,29 @@ storage:
           PrivateKey=$wg_private_key
           ListenPort=51820
           EOF
+          )
 
-          # List all peer secrets and add them to the netdev file
+          # List all peer secrets and add them to the netdev configuration
           peer_secrets=$(list_secret_ids \
             | grep -E '/wg-peer-[^/]*$' | sed 's|.*/||' | sort -V)
 
+          forward_rules=""
+          input_rules=""
           for secret_name in $peer_secrets; do
             peer_value=$(get_secret "$secret_name")
-            echo -e "\n[WireGuardPeer]\n$peer_value" >> "$NETDEV_CONFIG"
+            peer_input_rules=""
+            if ! process_peer "$peer_value"; then
+              # Fail closed: a peer with an unparseable restriction is not configured.
+              echo "Skipping $secret_name: invalid X-Allow or AllowedIPs configuration" >&2
+              continue
+            fi
+            new_netdev+=$'\n\n[WireGuardPeer]\n'"$peer_body"
+            forward_rules+="$peer_rules"
+            input_rules+="$peer_input_rules"
           done
 
           # Generate network configuration
-          cat > "$NETWORK_CONFIG" << EOF
+          new_network=$(cat << EOF
           [Match]
           Name=wg0
 
@@ -118,9 +204,40 @@ storage:
           IPForward=yes
           IPMasquerade=both
           EOF
+          )
+
+          # Generate the peer access-control ruleset (replaced atomically by nft -f)
+          new_acl=$(cat << EOF
+          table inet wireguard-acl
+          delete table inet wireguard-acl
+          table inet wireguard-acl {
+            chain forward {
+              type filter hook forward priority filter; policy accept;
+          $forward_rules  }
+
+            chain input {
+              type filter hook input priority filter; policy accept;
+          $input_rules  }
+          }
+          EOF
+          )
+
+          # Apply the ACL before any peer change, so a restricted peer is never
+          # brought up without its rules. Abort on failure to keep the old config.
+          acl_tmp=$(mktemp)
+          trap 'rm -f "$acl_tmp"' EXIT
+          printf '%s\n' "$new_acl" > "$acl_tmp"
+          nft -c -f "$acl_tmp"
+
+          if ! cmp -s "$acl_tmp" "$ACL_CONFIG" || ! nft list table inet wireguard-acl > /dev/null 2>&1; then
+            echo "Applying WireGuard peer access control..."
+            nft -f "$acl_tmp"
+            install -m 0600 "$acl_tmp" "$ACL_CONFIG"
+          fi
 
           # Check if files actually changed
-          new_hash=$(cat "$NETDEV_CONFIG" "$NETWORK_CONFIG" | sha256sum | cut -d' ' -f1)
+          current_hash=$(cat "$NETDEV_CONFIG" "$NETWORK_CONFIG" | sha256sum | cut -d' ' -f1)
+          new_hash=$(printf '%s\n%s\n' "$new_netdev" "$new_network" | sha256sum | cut -d' ' -f1)
 
           if [[ "$new_hash" == "$current_hash" ]]; then
             echo "No configuration changes detected."
@@ -128,11 +245,33 @@ storage:
           fi
 
           echo "Configuration changes detected, WireGuard configuration updated."
+          printf '%s\n' "$new_netdev" > "$NETDEV_CONFIG"
+          printf '%s\n' "$new_network" > "$NETWORK_CONFIG"
 
           # Restart systemd-networkd so .netdev changes (private key, peers) are re-applied
           systemctl restart systemd-networkd
 
           echo "WireGuard configuration updated successfully."
+
+    # Restore the last applied peer access control before networking starts
+    - path: /etc/systemd/system/wireguard-acl.service
+      mode: 0644
+      contents:
+        inline: |-
+          [Unit]
+          Description=WireGuard peer access control
+          DefaultDependencies=no
+          Before=network-pre.target
+          Wants=network-pre.target
+          ConditionPathExists=/etc/wireguard-acl.nft
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=nft -f /etc/wireguard-acl.nft
+
+          [Install]
+          WantedBy=multi-user.target
 
     # Systemd service for WireGuard manager
     - path: /etc/systemd/system/wireguard-manager.service
